@@ -1,4 +1,3 @@
-import itertools
 import re
 import time
 from dataclasses import dataclass
@@ -7,19 +6,50 @@ from pathlib import Path
 
 from rich.console import Console
 
-from aigram.config import get_config_path, load_config
-from aigram.context import Conversation, DEFAULT_MAX_TOKENS, phase_line
+from aigram.context import Conversation, phase_line
 from aigram.lang.base import LanguageModel
+from aigram.provider import ProviderError, load_provider
 from aigram.state import RunState, load_state, save_state, state_path
 
 console = Console()
 
+# Fully static -- identical on every single call, regardless of mode, language,
+# or spec. These are exactly the instructions worth pinning as a persistent
+# system prompt on an agent platform (see README.md) instead of resending every
+# request; when `lean_prompt` is on for the configured agent profile, they're
+# omitted here on the assumption they're already configured externally.
+PERSONA_PREAMBLE = (
+    "You are a code-generation engine, not a conversational assistant. Output "
+    "only what the format below asks for: no explanations, no commentary, no "
+    "follow-up questions, no markdown prose anywhere in your response."
+)
+
+STRICT_OUTPUT_RULES = (
+    "Strict output rules:\n"
+    "- Do not use markdown code fences (no ``` anywhere in your response).\n"
+    "- Do not add any commentary, explanations, questions, or text of any kind "
+    "outside the summary and file sections above.\n"
+    "- Match every function/type name and signature given in these instructions "
+    "exactly as written -- do not rename or restyle them.\n"
+    "- Your entire response must consist of only the summary section followed by "
+    "the file section(s). Nothing before, nothing after."
+)
+
+FINAL_REMINDER = (
+    "Reminder: your entire response must be ONLY the ===SUMMARY=== and "
+    "===FILE=== sections in the exact format described above -- no prose "
+    "before or after, no markdown fences, no questions."
+)
+
+# Always sent -- {language} varies per call.
 CORE_GROUND_RULES = (
     "Create a standalone module for {language} that can be copied directly into an "
     "existing code base."
 )
 
-FILE_PROTOCOL = (
+# Always sent -- {count}/{filenames} vary per mode+language combination, so this
+# can't be pinned externally the way the rules above can.
+FILE_FORMAT = (
     "First, output a summary section of the exact form:\n"
     "===SUMMARY===\n"
     "<one to three sentences describing this version -- if this is a revision, say "
@@ -29,8 +59,7 @@ FILE_PROTOCOL = (
     "For each file, output a line of the exact form:\n"
     "===FILE: <filename>===\n"
     "followed immediately by the complete, final contents of that file, and nothing "
-    "else. Do not use markdown code fences. Do not add commentary, explanations, or "
-    "text outside of the summary and file sections."
+    "else."
 )
 
 SUMMARY_RE = re.compile(r"===SUMMARY===\s*\n(.*?)\n===END SUMMARY===", re.DOTALL)
@@ -71,6 +100,16 @@ def strip_reasoning(text: str) -> str:
     for pattern in REASONING_PATTERNS:
         text = pattern.sub("", text)
     return text
+
+
+@dataclass
+class ParseFailure:
+    """Stands in for a Preparation when the response couldn't even be parsed
+    into files -- so a parse failure feeds into the same failure/feedback/
+    budget handling as a build failure, instead of needing its own path."""
+
+    diagnostics: str
+    success: bool = False
 
 
 @dataclass
@@ -183,15 +222,26 @@ def build_system_prompt(
     filenames: list[str],
     lang_model: LanguageModel,
     spec_text: str | None = None,
+    lean: bool = False,
 ) -> str:
-    parts = [CORE_GROUND_RULES.format(language=language), mode.prompt]
+    """lean=True omits the fully-static boilerplate (persona/strict-output-
+    rules/final-reminder) on the assumption it's already configured as a
+    persistent system prompt on the agent platform -- see README.md."""
+    parts = []
+    if not lean:
+        parts.append(PERSONA_PREAMBLE)
+    parts.append(CORE_GROUND_RULES.format(language=language))
+    parts.append(mode.prompt)
     if spec_text:
         parts.append(f"Specification:\n{spec_text}")
     parts += [
         lang_model.lang_rules(),
         lang_model.mode_rules(),
-        FILE_PROTOCOL.format(count=len(filenames), filenames=", ".join(filenames)),
+        FILE_FORMAT.format(count=len(filenames), filenames=", ".join(filenames)),
     ]
+    if not lean:
+        parts.append(STRICT_OUTPUT_RULES)
+        parts.append(FINAL_REMINDER)
     return "\n\n".join(parts)
 
 
@@ -203,6 +253,10 @@ def parse_fenced_code_blocks(text: str, filenames: list[str]) -> dict[str, str] 
     if len(blocks) != len(filenames):
         return None
     return dict(zip(filenames, blocks))
+
+
+class ParseError(Exception):
+    pass
 
 
 def parse_generated_files(text: str, filenames: list[str]) -> dict[str, str]:
@@ -231,74 +285,10 @@ def parse_generated_files(text: str, filenames: list[str]) -> dict[str, str]:
         console.print("[yellow]warning:[/yellow] no ===FILE=== markers found, falling back to fenced code blocks")
         return fenced
 
-    console.print("[red]error:[/red] could not parse generated output into the expected files")
-    raise SystemExit(1)
-
-
-def get_ai_config() -> tuple[str, str | None, str | None, int]:
-    parser = load_config(get_config_path())
-    if not parser.has_option("ai", "model"):
-        console.print(
-            "[red]error:[/red] no model configured. Set one with "
-            "[bold]aigram config ai.model <model>[/bold]"
-        )
-        raise SystemExit(1)
-    model = parser.get("ai", "model")
-    api_key = parser.get("ai", "api_key", fallback=None)
-    api_base = parser.get("ai", "api_base", fallback=None)
-    max_tokens = parser.getint("ai", "max_tokens", fallback=DEFAULT_MAX_TOKENS)
-    return model, api_key, api_base, max_tokens
-
-
-def fetch_raw_output(
-    model: str,
-    messages: list[dict],
-    api_key: str | None,
-    api_base: str | None,
-    raw_output_path: Path,
-) -> tuple[str, dict | None, float]:
-    """Stream the completion to disk (flushing every chunk, so nothing is lost
-    if generation is interrupted or the response later fails to parse).
-    Returns (text, usage, duration). usage is the API's own reported token
-    counts if the provider supports `stream_options.include_usage` -- free,
-    since it just rides along on the response we already requested -- else
-    None, in which case the caller falls back to a local estimate."""
-    import litellm  # deferred: litellm is slow to import, so only pay for it here
-
-    start = time.perf_counter()
-
-    def open_stream(with_usage: bool):
-        kwargs = {"stream_options": {"include_usage": True}} if with_usage else {}
-        return litellm.completion(
-            model=model, messages=messages, api_key=api_key, api_base=api_base,
-            stream=True, **kwargs,
-        )
-
-    try:
-        stream = open_stream(True)
-        chunk_iter = itertools.chain([next(stream)], stream)
-    except Exception:
-        chunk_iter = open_stream(False)
-
-    chunks: list[str] = []
-    usage: dict | None = None
-    with raw_output_path.open("w") as f:
-        for chunk in chunk_iter:
-            chunk_usage = getattr(chunk, "usage", None)
-            if chunk_usage:
-                usage = {
-                    "prompt_tokens": getattr(chunk_usage, "prompt_tokens", 0),
-                    "completion_tokens": getattr(chunk_usage, "completion_tokens", 0),
-                    "total_tokens": getattr(chunk_usage, "total_tokens", 0),
-                }
-            delta = chunk.choices[0].delta.content if chunk.choices else None
-            if delta:
-                f.write(delta)
-                f.flush()
-                chunks.append(delta)
-
-    duration = time.perf_counter() - start
-    return "".join(chunks), usage, duration
+    raise ParseError(
+        f"could not parse the response into the expected files ({', '.join(filenames)}); "
+        "no ===FILE=== markers or matching fenced code blocks were found"
+    )
 
 
 def rotate(path: Path, round_num: int) -> None:
@@ -308,18 +298,14 @@ def rotate(path: Path, round_num: int) -> None:
         path.rename(path.with_name(f"{path.name}.{round_num}"))
 
 
-def run_self_test(mode: Mode, test_input: str, actual_output: str) -> tuple[bool, str]:
-    import litellm  # deferred: litellm is slow to import, so only pay for it here
-
-    model, api_key, api_base, _max_tokens = get_ai_config()
+def run_self_test(mode: Mode, test_input: str, actual_output: str, agent: str = "ai") -> tuple[bool, str]:
     prompt = mode.self_test_prompt(test_input, actual_output)
-    response = litellm.completion(
-        model=model,
-        api_key=api_key,
-        api_base=api_base,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    text = strip_reasoning(response.choices[0].message.content).strip()
+    try:
+        provider, _max_tokens = load_provider(agent)
+        response = provider.complete([{"role": "user", "content": prompt}])
+    except ProviderError as e:
+        return False, f"self-test judge call failed: {e}"
+    text = strip_reasoning(response.text).strip()
     passed = text.upper().startswith("PASS")
     return passed, text
 
@@ -335,6 +321,7 @@ def run_refine_loop(
     tests_dir: Path | None,
     force_strategy: str | None,
     resume_state: RunState | None = None,
+    agent: str = "ai",
 ):
     """Generate, build, and (if a test set exists) test the module, feeding
     build errors or test failures back to the model. Each stage -- "get it to
@@ -348,18 +335,29 @@ def run_refine_loop(
     filenames = [p.name for p in out_paths]
     raw_path = outdir / f"{mode.name}.raw"
     log_path = outdir / f"{mode.name}.log"
-    model, api_key, api_base, max_tokens = get_ai_config()
+    try:
+        provider, max_tokens = load_provider(agent)
+    except ProviderError as e:
+        console.print(f"[red]error:[/red] {e}")
+        raise SystemExit(1)
+
+    lean = getattr(provider, "lean_prompt", False)
 
     if resume_state is not None:
-        convo = Conversation(model, resume_state.system_prompt, resume_state.request, max_tokens)
+        convo = Conversation(provider.label, resume_state.system_prompt, resume_state.request, max_tokens)
         convo.set_generation(resume_state.generation)
         convo.set_feedback(resume_state.feedback)
         ever_built = resume_state.build_success
         history = list(resume_state.history)
     else:
-        system_prompt = build_system_prompt(mode, language, filenames, lang_model, spec_text)
+        system_prompt = build_system_prompt(mode, language, filenames, lang_model, spec_text, lean)
         request = f"Generate the {mode.name} module for {language}."
-        convo = Conversation(model, system_prompt, request, max_tokens)
+        if not lean:
+            request += (
+                " Respond with ONLY the ===SUMMARY=== and ===FILE=== sections described "
+                "in your instructions -- no other text, no markdown fences, no questions."
+            )
+        convo = Conversation(provider.label, system_prompt, request, max_tokens)
         ever_built = False
         history = []
         if log_path.exists():
@@ -390,26 +388,40 @@ def run_refine_loop(
         sent_messages = convo.as_messages()
         with console.status(f"[bold]generating {mode.name} module for {language} ({stage_label})..."):
             rotate(raw_path, attempt - 1)
-            text, usage, duration = fetch_raw_output(model, sent_messages, api_key, api_base, raw_path)
+            try:
+                response = provider.complete(sent_messages, raw_path)
+            except ProviderError as e:
+                console.print(f"[red]error:[/red] {e}")
+                raise SystemExit(1)
+        text = response.text
         log_interaction(log_path, f"round {attempt} ({stage_label})", sent_messages, text)
         convo.set_generation(text)
-        console.print(convo.stats_line(f"generate ({stage_label})", duration, usage))
+        console.print(convo.stats_line(f"generate ({stage_label})", response.duration, response.usage))
 
         round_summary = parse_summary(strip_reasoning(text)) or "(no summary provided)"
         console.print(f"[cyan]summary:[/cyan] {round_summary}")
 
-        files = parse_generated_files(text, filenames)
-        for out_path, filename in zip(out_paths, filenames):
-            rotate(out_path, attempt - 1)
-            out_path.write_text(files[filename])
-            console.print(f"[green]wrote[/green] {out_path}")
+        try:
+            files = parse_generated_files(text, filenames)
+        except ParseError as e:
+            console.print(f"[red]parse ({stage_label}): FAILED[/red] -- {e}")
+            prep = ParseFailure(
+                f"Your response could not be parsed: {e}. Resend using exactly the "
+                "===SUMMARY=== / ===FILE=== format described in your instructions, "
+                "with no other text."
+            )
+        else:
+            for out_path, filename in zip(out_paths, filenames):
+                rotate(out_path, attempt - 1)
+                out_path.write_text(files[filename])
+                console.print(f"[green]wrote[/green] {out_path}")
 
-        build_start = time.perf_counter()
-        prep = lang_model.prepare_test(out_paths)
-        console.print(
-            phase_line(f"build ({stage_label})", time.perf_counter() - build_start)
-            + (" [green]OK[/green]" if prep.success else " [red]FAILED[/red]")
-        )
+            build_start = time.perf_counter()
+            prep = lang_model.prepare_test(out_paths)
+            console.print(
+                phase_line(f"build ({stage_label})", time.perf_counter() - build_start)
+                + (" [green]OK[/green]" if prep.success else " [red]FAILED[/red]")
+            )
 
         if not prep.success:
             first_line = prep.diagnostics.splitlines()[0] if prep.diagnostics else "unknown error"
@@ -417,6 +429,7 @@ def run_refine_loop(
             convo.set_feedback(with_history(
                 "The build failed with the following error. Fix it and resend ALL "
                 f"files using the same ===FILE=== format.\n\n{prep.diagnostics}"
+                + ("" if lean else f"\n\n{FINAL_REMINDER}")
             ))
             budget_used = test_rounds_used if ever_built else build_rounds_used
             if budget_used >= max_iterations:
@@ -430,7 +443,7 @@ def run_refine_loop(
             return prep, results, convo, history
 
         test_start = time.perf_counter()
-        results = run_tests(tests_dir, prep, mode, force_strategy, outdir)
+        results = run_tests(tests_dir, prep, mode, force_strategy, outdir, agent)
         failed = [r for r in results if not r.passed]
         console.print(
             phase_line(f"tests ({stage_label})", time.perf_counter() - test_start)
@@ -452,6 +465,7 @@ def run_refine_loop(
             f"The build succeeded, but {len(failed)}/{len(results)} test case(s) failed:\n"
             f"{failure_summary}\n\nFix the module to satisfy the specification and resend ALL "
             "files using the same ===FILE=== format."
+            + ("" if lean else f"\n\n{FINAL_REMINDER}")
         ))
         if test_rounds_used >= max_iterations:
             return prep, results, convo, history  # feedback left in place, for --continue
@@ -468,6 +482,7 @@ def run_mode(
     existing: bool = False,
     continue_run: bool = False,
     max_iterations: int = 2,
+    agent: str = "ai",
 ) -> None:
     from aigram.lang import load_language_model
     from aigram.lang.base import UnsupportedLanguageError, UnsupportedModeError
@@ -518,7 +533,7 @@ def run_mode(
         if tests_dir is not None:
             from aigram.testing import run_tests
 
-            run_tests(tests_dir, prep, mode, force_strategy, out_path)
+            run_tests(tests_dir, prep, mode, force_strategy, out_path, agent)
         return
 
     if resume_state is not None and not resume_state.feedback:
@@ -528,7 +543,7 @@ def run_mode(
     started_at = resume_state.started_at if resume_state else datetime.now(timezone.utc).isoformat()
     prep, results, convo, history = run_refine_loop(
         mode, language, out_paths, out_path, lang_model, max_iterations, spec_text,
-        tests_dir, force_strategy, resume_state,
+        tests_dir, force_strategy, resume_state, agent,
     )
 
     prompt_tokens, completion_tokens, duration, any_actual = convo.usage_totals()

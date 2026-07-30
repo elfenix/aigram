@@ -48,9 +48,17 @@ def cmd_config(args: argparse.Namespace) -> None:
 
 def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
     from aigram import ai  # deferred: pulls in litellm, which is slow to import
+    from aigram.provider import AGENT_NAME_RE
 
     if args.continue_run and args.existing:
         console.print("[red]error:[/red] --continue and --existing cannot be combined")
+        raise SystemExit(1)
+
+    if not AGENT_NAME_RE.match(args.agent):
+        console.print(
+            f"[red]error:[/red] invalid --agent {args.agent!r}: must be a simple identifier "
+            "(letters, digits, underscore, not starting with a digit)"
+        )
         raise SystemExit(1)
 
     mode = ai.MODES[mode_name]
@@ -65,6 +73,7 @@ def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
         existing=args.existing,
         continue_run=args.continue_run,
         max_iterations=args.iterations,
+        agent=args.agent,
     )
 
 
@@ -117,6 +126,11 @@ def build_parser() -> argparse.ArgumentParser:
             "-i", dest="iterations", type=int, default=2, metavar="COUNT",
             help="max model round trips per stage -- build, then tests -- if it "
                  "keeps failing (default: 2)",
+        )
+        mode_parser.add_argument(
+            "--agent", default="ai", metavar="NAME",
+            help="named agent config profile to use (default: 'ai'). Configure "
+                 "one via 'aigram config ai-<name>.model ...' etc.",
         )
         mode_parser.set_defaults(func=lambda args, name=mode.name: cmd_run_mode(name, args))
 

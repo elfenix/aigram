@@ -56,21 +56,22 @@ def run_test_case(
     mode: ai.Mode,
     force_strategy: str | None,
     outdir: Path,
+    agent: str = "ai",
 ) -> TestResult:
-    actual_path = outdir / f"{case.name}.actual"
-    rotate_if_exists(actual_path)
+    # Named .out (not .actual), so a passing/reviewed run's output can be
+    # lifted straight into the spec's tests/ dir as new fixtures with a plain
+    # `mv outdir/*.out specdir/tests/` -- no renaming needed.
+    out_path = outdir / f"{case.name}.out"
+    rotate_if_exists(out_path)
     try:
-        prep.run_test(case.input_path, actual_path)
+        prep.run_test(case.input_path, out_path)
     except TestExecutionError as e:
         return TestResult(case.name, False, f"execution failed: {e}")
 
-    actual_text = actual_path.read_text()
+    actual_text = out_path.read_text()
     strategy = force_strategy or ("verify" if case.expected_path is not None else "self-test")
 
     if strategy == "report":
-        out_path = outdir / f"{case.name}.out"
-        rotate_if_exists(out_path)
-        out_path.write_text(actual_text)
         return TestResult(case.name, True, f"saved {out_path}")
 
     if strategy == "verify":
@@ -83,7 +84,7 @@ def run_test_case(
         return TestResult(case.name, True, "matches expected output")
 
     if strategy == "self-test":
-        passed, detail = ai.run_self_test(mode, case.input_path.read_text(), actual_text)
+        passed, detail = ai.run_self_test(mode, case.input_path.read_text(), actual_text, agent)
         return TestResult(case.name, passed, detail)
 
     raise ValueError(f"unknown test strategy {strategy!r}")
@@ -95,9 +96,10 @@ def run_tests(
     mode: ai.Mode,
     force_strategy: str | None,
     outdir: Path,
+    agent: str = "ai",
 ) -> list[TestResult]:
     cases = discover_test_cases(tests_dir)
-    results = [run_test_case(case, prep, mode, force_strategy, outdir) for case in cases]
+    results = [run_test_case(case, prep, mode, force_strategy, outdir, agent) for case in cases]
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("Case")
