@@ -160,20 +160,14 @@ def fetch_raw_output(
     messages: list[dict],
     api_key: str | None,
     api_base: str | None,
-    raw_output_path: str | None,
+    raw_output_path: Path,
 ) -> str:
     import litellm  # deferred: litellm is slow to import, so only pay for it here
-
-    if raw_output_path is None:
-        response = litellm.completion(
-            model=model, messages=messages, api_key=api_key, api_base=api_base
-        )
-        return response.choices[0].message.content
 
     # Stream to disk, flushing every chunk, so nothing is lost if generation
     # is interrupted or the response later fails to parse.
     chunks: list[str] = []
-    with open(raw_output_path, "w") as f:
+    with raw_output_path.open("w") as f:
         stream = litellm.completion(
             model=model,
             messages=messages,
@@ -189,6 +183,13 @@ def fetch_raw_output(
                 chunks.append(delta)
 
     return "".join(chunks)
+
+
+def rotate(path: Path, round_num: int) -> None:
+    """Preserve the file currently at `path` (the output of round `round_num`)
+    under a numbered suffix, so nothing generated is ever silently lost."""
+    if path.exists():
+        path.rename(path.with_name(f"{path.name}.{round_num}"))
 
 
 def run_self_test(mode: Mode, test_input: str, actual_output: str) -> tuple[bool, str]:
@@ -211,27 +212,29 @@ def generate_with_retries(
     mode: Mode,
     language: str,
     out_paths: list[Path],
+    outdir: Path,
     lang_model: LanguageModel,
-    raw_output_path: str | None,
     max_iterations: int,
     spec_text: str | None = None,
 ):
     filenames = [p.name for p in out_paths]
+    raw_path = outdir / f"{mode.name}.raw"
     model, api_key, api_base = get_ai_config()
     messages = build_messages(mode, language, filenames, lang_model, spec_text)
 
     attempt = 0
     while True:
         attempt += 1
-        raw_path = raw_output_path if attempt == 1 else None
         with console.status(
             f"[bold]generating {mode.name} module for {language} "
             f"(attempt {attempt}/{max_iterations})..."
         ):
+            rotate(raw_path, attempt - 1)
             text = fetch_raw_output(model, messages, api_key, api_base, raw_path)
 
         files = parse_generated_files(text, filenames)
         for out_path, filename in zip(out_paths, filenames):
+            rotate(out_path, attempt - 1)
             out_path.write_text(files[filename])
             console.print(f"[green]wrote[/green] {out_path}")
 
@@ -258,34 +261,27 @@ def generate_with_retries(
 def run_mode(
     mode: Mode,
     language: str,
-    out: list[str],
+    spec_dir: str,
+    outdir: str,
     lang_impl: str | None = None,
-    raw_output_path: str | None = None,
-    spec_dir: str | None = None,
-    tests_dir: str | None = None,
-    outdir: str | None = None,
-    actualdir: str | None = None,
     self_test: bool = False,
     report: bool = False,
     existing: bool = False,
-    force: bool = False,
     max_iterations: int = 1,
 ) -> None:
     from aigram.lang import load_language_model
     from aigram.lang.base import UnsupportedLanguageError, UnsupportedModeError
 
-    spec_text = None
-    if spec_dir is not None:
-        spec_path = Path(spec_dir)
-        spec_md = spec_path / "spec.md"
-        if not spec_md.exists():
-            console.print(f"[red]error:[/red] {spec_md} does not exist")
-            raise SystemExit(1)
-        spec_text = spec_md.read_text()
-        if tests_dir is None:
-            tests_dir = str(spec_path / "tests")
-        if outdir is None:
-            outdir = str(spec_path / "tests")
+    spec_path = Path(spec_dir)
+    spec_md = spec_path / "spec.md"
+    if not spec_md.exists():
+        console.print(f"[red]error:[/red] {spec_md} does not exist")
+        raise SystemExit(1)
+    spec_text = spec_md.read_text()
+    tests_dir = spec_path / "tests"
+
+    out_path = Path(outdir)
+    out_path.mkdir(parents=True, exist_ok=True)
 
     try:
         lang_model = load_language_model(language, mode.name, lang_impl)
@@ -293,16 +289,7 @@ def run_mode(
         console.print(f"[red]error:[/red] {e}")
         raise SystemExit(1)
 
-    expected_files = lang_model.module_files()
-    if len(out) != len(expected_files):
-        roles = ", ".join(f.role for f in expected_files)
-        console.print(
-            f"[red]error:[/red] {language} {mode.name} expects {len(expected_files)} "
-            f"output file(s) ({roles}), got {len(out)}"
-        )
-        raise SystemExit(1)
-
-    out_paths = [Path(p) for p in out]
+    out_paths = [out_path / f"{mode.name}{fs.suffix}" for fs in lang_model.module_files()]
 
     if existing:
         missing = [p for p in out_paths if not p.exists()]
@@ -314,16 +301,8 @@ def run_mode(
             raise SystemExit(1)
         prep = lang_model.prepare_test(out_paths)
     else:
-        if not force:
-            clobbered = [p for p in out_paths if p.exists()]
-            if clobbered:
-                console.print(
-                    f"[red]error:[/red] output file(s) already exist: "
-                    f"{', '.join(str(p) for p in clobbered)} (use -f to overwrite)"
-                )
-                raise SystemExit(1)
         prep = generate_with_retries(
-            mode, language, out_paths, lang_model, raw_output_path, max_iterations, spec_text
+            mode, language, out_paths, out_path, lang_model, max_iterations, spec_text
         )
 
     if not prep.success:
@@ -331,16 +310,8 @@ def run_mode(
         raise SystemExit(1)
     console.print("[green]build OK[/green]")
 
-    if tests_dir is not None:
+    if tests_dir.exists():
         from aigram.testing import run_tests
 
         force_strategy = "report" if report else ("self-test" if self_test else None)
-        run_tests(
-            Path(tests_dir),
-            prep,
-            mode,
-            force_strategy,
-            force,
-            outdir=Path(outdir) if outdir is not None else None,
-            actualdir=Path(actualdir) if actualdir is not None else None,
-        )
+        run_tests(tests_dir, prep, mode, force_strategy, out_path)

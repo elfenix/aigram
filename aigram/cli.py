@@ -49,27 +49,16 @@ def cmd_config(args: argparse.Namespace) -> None:
 def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
     from aigram import ai  # deferred: pulls in litellm, which is slow to import
 
-    if (args.self_test or args.report or args.existing) and args.tests is None and args.spec is None:
-        console.print(
-            "[red]error:[/red] --self-test, --report, and --existing require --tests or --spec"
-        )
-        raise SystemExit(1)
-
     mode = ai.MODES[mode_name]
     ai.run_mode(
         mode,
         args.language,
-        args.out,
+        args.specdir,
+        args.outdir,
         lang_impl=args.lang_impl,
-        raw_output_path=args.raw_output,
-        spec_dir=args.spec,
-        tests_dir=args.tests,
-        outdir=args.outdir,
-        actualdir=args.actualdir,
         self_test=args.self_test,
         report=args.report,
         existing=args.existing,
-        force=args.force,
         max_iterations=args.iterations,
     )
 
@@ -88,39 +77,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     for mode in MODES.values():
         mode_parser = subparsers.add_parser(mode.name, help=f"generate/test the {mode.name} module")
+        mode_parser.add_argument("language", help="target programming language")
         mode_parser.add_argument(
-            "-l", "--language", required=True, help="target programming language"
+            "specdir", help="spec directory: spec.md (prompt context) plus a tests/ "
+                             "folder of case.in/case.out pairs"
         )
         mode_parser.add_argument(
-            "--out", nargs="+", required=True, metavar="FILE",
-            help="output file(s), in the order the language plugin expects them",
+            "outdir", help="directory for generated files and build/test artifacts"
         )
         mode_parser.add_argument(
             "--lang-impl", metavar="MODULE",
             help="dotted path to a language plugin module, overriding the built-in one "
                  "(must define get_mode_implementation)",
-        )
-        mode_parser.add_argument(
-            "--raw-output", metavar="FILE",
-            help="save the raw LLM response to FILE as it streams in, before parsing",
-        )
-        mode_parser.add_argument(
-            "--spec", metavar="DIR",
-            help="spec directory containing spec.md (prompt context) and a tests/ "
-                 "folder of case.in/case.out pairs; sets --tests and --outdir "
-                 "defaults to DIR/tests unless overridden",
-        )
-        mode_parser.add_argument(
-            "--tests", metavar="DIR",
-            help="test-set directory of case.in/case.out pairs to run after building",
-        )
-        mode_parser.add_argument(
-            "--outdir", metavar="DIR",
-            help="directory for .out files, if different from --tests (defaults to --tests)",
-        )
-        mode_parser.add_argument(
-            "--actualdir", metavar="DIR",
-            help="directory to save actual test output to (defaults to a tempdir)",
         )
         strategy_group = mode_parser.add_mutually_exclusive_group()
         strategy_group.add_argument(
@@ -133,11 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         mode_parser.add_argument(
             "--existing", action="store_true",
-            help="skip generation; treat the --out files as already generated",
-        )
-        mode_parser.add_argument(
-            "-f", dest="force", action="store_true",
-            help="overwrite existing output/.out files instead of erroring",
+            help="skip generation; treat the system-expected files in outdir as already generated",
         )
         mode_parser.add_argument(
             "-i", dest="iterations", type=int, default=1, metavar="COUNT",

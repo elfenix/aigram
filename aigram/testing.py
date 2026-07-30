@@ -1,4 +1,3 @@
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,10 +24,20 @@ class TestResult:
     detail: str
 
 
-def discover_test_cases(tests_dir: Path, outdir: Path) -> list[TestCase]:
+def rotate_if_exists(path: Path) -> None:
+    """Preserve an existing file under a numbered suffix instead of clobbering it."""
+    if not path.exists():
+        return
+    n = 1
+    while path.with_name(f"{path.name}.{n}").exists():
+        n += 1
+    path.rename(path.with_name(f"{path.name}.{n}"))
+
+
+def discover_test_cases(tests_dir: Path) -> list[TestCase]:
     cases = []
     for in_path in sorted(tests_dir.glob("*.in")):
-        expected_path = outdir / f"{in_path.stem}.out"
+        expected_path = tests_dir / f"{in_path.stem}.out"
         cases.append(
             TestCase(
                 name=in_path.stem,
@@ -46,11 +55,10 @@ def run_test_case(
     prep: Preparation,
     mode: ai.Mode,
     force_strategy: str | None,
-    force: bool,
     outdir: Path,
-    actualdir: Path,
 ) -> TestResult:
-    actual_path = actualdir / f"{case.name}.actual"
+    actual_path = outdir / f"{case.name}.actual"
+    rotate_if_exists(actual_path)
     try:
         prep.run_test(case.input_path, actual_path)
     except TestExecutionError as e:
@@ -61,8 +69,7 @@ def run_test_case(
 
     if strategy == "report":
         out_path = outdir / f"{case.name}.out"
-        if out_path.exists() and not force:
-            return TestResult(case.name, False, f"{out_path} already exists (use -f to overwrite)")
+        rotate_if_exists(out_path)
         out_path.write_text(actual_text)
         return TestResult(case.name, True, f"saved {out_path}")
 
@@ -87,24 +94,10 @@ def run_tests(
     prep: Preparation,
     mode: ai.Mode,
     force_strategy: str | None,
-    force: bool,
-    outdir: Path | None = None,
-    actualdir: Path | None = None,
+    outdir: Path,
 ) -> list[TestResult]:
-    outdir = outdir if outdir is not None else tests_dir
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    if actualdir is None:
-        actualdir = Path(tempfile.mkdtemp(prefix="aigram-actual-"))
-        console.print(f"[dim]actual test output saved to {actualdir}[/dim]")
-    else:
-        actualdir.mkdir(parents=True, exist_ok=True)
-
-    cases = discover_test_cases(tests_dir, outdir)
-    results = [
-        run_test_case(case, prep, mode, force_strategy, force, outdir, actualdir)
-        for case in cases
-    ]
+    cases = discover_test_cases(tests_dir)
+    results = [run_test_case(case, prep, mode, force_strategy, outdir) for case in cases]
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("Case")
