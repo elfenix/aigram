@@ -37,8 +37,8 @@ STRICT_OUTPUT_RULES = (
 
 FINAL_REMINDER = (
     "Reminder: your entire response must be ONLY the ===SUMMARY=== and "
-    "===FILE=== sections in the exact format described above -- no prose "
-    "before or after, no markdown fences, no questions."
+    "===FILE=== sections in the exact format described above, ending with "
+    "===END=== -- no prose before or after, no markdown fences, no questions."
 )
 
 # Always sent -- {language} varies per call.
@@ -59,10 +59,34 @@ FILE_FORMAT = (
     "For each file, output a line of the exact form:\n"
     "===FILE: <filename>===\n"
     "followed immediately by the complete, final contents of that file, and nothing "
-    "else."
+    "else.\n\n"
+    "After the LAST file's complete contents, output a final line containing "
+    "exactly:\n"
+    "===END===\n"
+    "This must be the very last thing in your response -- it tells the harness "
+    "your response is complete and was not cut off."
 )
 
 SUMMARY_RE = re.compile(r"===SUMMARY===\s*\n(.*?)\n===END SUMMARY===", re.DOTALL)
+END_MARKER_RE = re.compile(r"===END===\s*$")
+
+# Hard safety cap on continuation requests for a single truncated response,
+# independent of -i (which governs generate/build/test refinement rounds, a
+# different concern from "this one response got cut off mid-file").
+MAX_CONTINUATIONS = 5
+
+CONTINUE_REQUEST = (
+    "Your previous response was cut off before the required ===END=== marker "
+    "-- it hit an output length limit partway through. Continue EXACTLY from "
+    "where you left off: do not repeat any content already written, do not "
+    "restart the summary or any file, and do not add any commentary about the "
+    "cutoff. Resume output immediately, and finish with ===END=== once the "
+    "last file is complete."
+)
+
+
+def has_end_marker(text: str) -> bool:
+    return bool(END_MARKER_RE.search(strip_reasoning(text).rstrip()))
 
 
 def parse_summary(text: str) -> str:
@@ -310,6 +334,70 @@ def run_self_test(mode: Mode, test_input: str, actual_output: str, agent: str = 
     return passed, text
 
 
+def fetch_with_continuation(
+    provider, messages: list[dict], raw_path: Path, log_path: Path, label: str
+):
+    """Fetch a completion, automatically requesting continuations if the
+    response is missing the required ===END=== terminator -- the provider-
+    agnostic signal that it was cut off by an output-length limit partway
+    through a large file, rather than truncating silently. Concatenates text
+    and sums usage/duration across sub-calls; the first sub-call streams to
+    raw_path as usual, later ones are appended. Every sub-call (including
+    continuations) is logged individually, so a splice-boundary issue in the
+    concatenated result can be traced back to exactly where it was joined --
+    naive string concatenation at that boundary is the main risk here."""
+    from aigram.provider import LLMResponse
+
+    full_text = ""
+    total_prompt = total_completion = total_total = 0
+    total_duration = 0.0
+    any_usage = False
+    round_messages = list(messages)
+
+    for i in range(MAX_CONTINUATIONS + 1):
+        part_label = label if i == 0 else f"{label} [continuation {i}/{MAX_CONTINUATIONS}]"
+        response = provider.complete(round_messages, raw_path if i == 0 else None)
+        if i > 0 and raw_path is not None:
+            with raw_path.open("a") as f:
+                f.write(response.text)
+        log_interaction(log_path, part_label, round_messages, response.text)
+
+        full_text += response.text
+        total_duration += response.duration
+        if response.usage:
+            any_usage = True
+            total_prompt += response.usage.get("prompt_tokens", 0)
+            total_completion += response.usage.get("completion_tokens", 0)
+            total_total += response.usage.get("total_tokens", 0)
+
+        if has_end_marker(full_text) or i >= MAX_CONTINUATIONS:
+            break
+
+        console.print(
+            f"[yellow]response appears truncated (no ===END=== marker), "
+            f"requesting continuation ({i + 1}/{MAX_CONTINUATIONS})...[/yellow]"
+        )
+        round_messages = round_messages + [
+            {"role": "assistant", "content": response.text},
+            {"role": "user", "content": CONTINUE_REQUEST},
+        ]
+
+    if not has_end_marker(full_text):
+        console.print(
+            f"[yellow]warning:[/yellow] gave up after {MAX_CONTINUATIONS} continuation(s) "
+            "without seeing ===END===; the response may still be incomplete"
+        )
+
+    usage = None
+    if any_usage:
+        usage = {
+            "prompt_tokens": total_prompt,
+            "completion_tokens": total_completion,
+            "total_tokens": total_total,
+        }
+    return LLMResponse(full_text, usage, total_duration)
+
+
 def run_refine_loop(
     mode: Mode,
     language: str,
@@ -389,12 +477,13 @@ def run_refine_loop(
         with console.status(f"[bold]generating {mode.name} module for {language} ({stage_label})..."):
             rotate(raw_path, attempt - 1)
             try:
-                response = provider.complete(sent_messages, raw_path)
+                response = fetch_with_continuation(
+                    provider, sent_messages, raw_path, log_path, f"round {attempt} ({stage_label})"
+                )
             except ProviderError as e:
                 console.print(f"[red]error:[/red] {e}")
                 raise SystemExit(1)
         text = response.text
-        log_interaction(log_path, f"round {attempt} ({stage_label})", sent_messages, text)
         convo.set_generation(text)
         console.print(convo.stats_line(f"generate ({stage_label})", response.duration, response.usage))
 
