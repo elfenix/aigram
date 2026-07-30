@@ -49,6 +49,10 @@ def cmd_config(args: argparse.Namespace) -> None:
 def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
     from aigram import ai  # deferred: pulls in litellm, which is slow to import
 
+    if args.continue_run and args.existing:
+        console.print("[red]error:[/red] --continue and --existing cannot be combined")
+        raise SystemExit(1)
+
     mode = ai.MODES[mode_name]
     ai.run_mode(
         mode,
@@ -59,6 +63,7 @@ def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
         self_test=args.self_test,
         report=args.report,
         existing=args.existing,
+        continue_run=args.continue_run,
         max_iterations=args.iterations,
     )
 
@@ -104,8 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
             help="skip generation; treat the system-expected files in outdir as already generated",
         )
         mode_parser.add_argument(
-            "-i", dest="iterations", type=int, default=1, metavar="COUNT",
-            help="max model round trips if the build fails (default: 1, no retry)",
+            "--continue", dest="continue_run", action="store_true",
+            help="resume refining from the previous run's saved state in outdir, "
+                 "with fresh iteration budgets",
+        )
+        mode_parser.add_argument(
+            "-i", dest="iterations", type=int, default=2, metavar="COUNT",
+            help="max model round trips per stage -- build, then tests -- if it "
+                 "keeps failing (default: 2)",
         )
         mode_parser.set_defaults(func=lambda args, name=mode.name: cmd_run_mode(name, args))
 

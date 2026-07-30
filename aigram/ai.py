@@ -1,11 +1,16 @@
+import itertools
 import re
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.console import Console
 
 from aigram.config import get_config_path, load_config
+from aigram.context import Conversation, DEFAULT_MAX_TOKENS, phase_line
 from aigram.lang.base import LanguageModel
+from aigram.state import RunState, load_state, save_state, state_path
 
 console = Console()
 
@@ -15,13 +20,41 @@ CORE_GROUND_RULES = (
 )
 
 FILE_PROTOCOL = (
-    "You must output exactly {count} file(s), in this order: {filenames}.\n"
+    "First, output a summary section of the exact form:\n"
+    "===SUMMARY===\n"
+    "<one to three sentences describing this version -- if this is a revision, say "
+    "what changed from the previous attempt and why>\n"
+    "===END SUMMARY===\n\n"
+    "Then output exactly {count} file(s), in this order: {filenames}.\n"
     "For each file, output a line of the exact form:\n"
     "===FILE: <filename>===\n"
     "followed immediately by the complete, final contents of that file, and nothing "
     "else. Do not use markdown code fences. Do not add commentary, explanations, or "
-    "text outside of these file sections."
+    "text outside of the summary and file sections."
 )
+
+SUMMARY_RE = re.compile(r"===SUMMARY===\s*\n(.*?)\n===END SUMMARY===", re.DOTALL)
+
+
+def parse_summary(text: str) -> str:
+    m = SUMMARY_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+LOG_SEPARATOR = "=" * 80
+
+
+def log_interaction(log_path: Path, label: str, messages: list[dict], response_text: str) -> None:
+    """Append the full outgoing prompt and incoming response to a persistent,
+    human-readable transcript -- distinct from the rotated per-round .raw
+    files, which only keep the latest response's own text."""
+    with log_path.open("a") as f:
+        f.write(f"\n{LOG_SEPARATOR}\n{label} - {datetime.now(timezone.utc).isoformat()}\n{LOG_SEPARATOR}\n")
+        f.write("\n--- SENT ---\n")
+        for m in messages:
+            f.write(f"\n[{m['role']}]\n{m['content']}\n")
+        f.write("\n--- RECEIVED ---\n")
+        f.write(response_text + "\n")
 
 # Wrappers some models use to set off a hidden reasoning/thinking preamble
 # before their real answer. Stripped before parsing, since it's free-form text
@@ -79,13 +112,13 @@ MODES = {
 }
 
 
-def build_messages(
+def build_system_prompt(
     mode: Mode,
     language: str,
     filenames: list[str],
     lang_model: LanguageModel,
     spec_text: str | None = None,
-) -> list[dict]:
+) -> str:
     parts = [CORE_GROUND_RULES.format(language=language), mode.prompt]
     if spec_text:
         parts.append(f"Specification:\n{spec_text}")
@@ -94,11 +127,7 @@ def build_messages(
         lang_model.mode_rules(),
         FILE_PROTOCOL.format(count=len(filenames), filenames=", ".join(filenames)),
     ]
-    system_prompt = "\n\n".join(parts)
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"Generate the {mode.name} module for {language}."},
-    ]
+    return "\n\n".join(parts)
 
 
 FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
@@ -141,7 +170,7 @@ def parse_generated_files(text: str, filenames: list[str]) -> dict[str, str]:
     raise SystemExit(1)
 
 
-def get_ai_config() -> tuple[str, str | None, str | None]:
+def get_ai_config() -> tuple[str, str | None, str | None, int]:
     parser = load_config(get_config_path())
     if not parser.has_option("ai", "model"):
         console.print(
@@ -152,7 +181,8 @@ def get_ai_config() -> tuple[str, str | None, str | None]:
     model = parser.get("ai", "model")
     api_key = parser.get("ai", "api_key", fallback=None)
     api_base = parser.get("ai", "api_base", fallback=None)
-    return model, api_key, api_base
+    max_tokens = parser.getint("ai", "max_tokens", fallback=DEFAULT_MAX_TOKENS)
+    return model, api_key, api_base, max_tokens
 
 
 def fetch_raw_output(
@@ -161,28 +191,49 @@ def fetch_raw_output(
     api_key: str | None,
     api_base: str | None,
     raw_output_path: Path,
-) -> str:
+) -> tuple[str, dict | None, float]:
+    """Stream the completion to disk (flushing every chunk, so nothing is lost
+    if generation is interrupted or the response later fails to parse).
+    Returns (text, usage, duration). usage is the API's own reported token
+    counts if the provider supports `stream_options.include_usage` -- free,
+    since it just rides along on the response we already requested -- else
+    None, in which case the caller falls back to a local estimate."""
     import litellm  # deferred: litellm is slow to import, so only pay for it here
 
-    # Stream to disk, flushing every chunk, so nothing is lost if generation
-    # is interrupted or the response later fails to parse.
-    chunks: list[str] = []
-    with raw_output_path.open("w") as f:
-        stream = litellm.completion(
-            model=model,
-            messages=messages,
-            api_key=api_key,
-            api_base=api_base,
-            stream=True,
+    start = time.perf_counter()
+
+    def open_stream(with_usage: bool):
+        kwargs = {"stream_options": {"include_usage": True}} if with_usage else {}
+        return litellm.completion(
+            model=model, messages=messages, api_key=api_key, api_base=api_base,
+            stream=True, **kwargs,
         )
-        for chunk in stream:
-            delta = chunk.choices[0].delta.content
+
+    try:
+        stream = open_stream(True)
+        chunk_iter = itertools.chain([next(stream)], stream)
+    except Exception:
+        chunk_iter = open_stream(False)
+
+    chunks: list[str] = []
+    usage: dict | None = None
+    with raw_output_path.open("w") as f:
+        for chunk in chunk_iter:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage:
+                usage = {
+                    "prompt_tokens": getattr(chunk_usage, "prompt_tokens", 0),
+                    "completion_tokens": getattr(chunk_usage, "completion_tokens", 0),
+                    "total_tokens": getattr(chunk_usage, "total_tokens", 0),
+                }
+            delta = chunk.choices[0].delta.content if chunk.choices else None
             if delta:
                 f.write(delta)
                 f.flush()
                 chunks.append(delta)
 
-    return "".join(chunks)
+    duration = time.perf_counter() - start
+    return "".join(chunks), usage, duration
 
 
 def rotate(path: Path, round_num: int) -> None:
@@ -195,7 +246,7 @@ def rotate(path: Path, round_num: int) -> None:
 def run_self_test(mode: Mode, test_input: str, actual_output: str) -> tuple[bool, str]:
     import litellm  # deferred: litellm is slow to import, so only pay for it here
 
-    model, api_key, api_base = get_ai_config()
+    model, api_key, api_base, _max_tokens = get_ai_config()
     prompt = mode.self_test_prompt(test_input, actual_output)
     response = litellm.completion(
         model=model,
@@ -208,29 +259,79 @@ def run_self_test(mode: Mode, test_input: str, actual_output: str) -> tuple[bool
     return passed, text
 
 
-def generate_with_retries(
+def run_refine_loop(
     mode: Mode,
     language: str,
     out_paths: list[Path],
     outdir: Path,
     lang_model: LanguageModel,
     max_iterations: int,
-    spec_text: str | None = None,
+    spec_text: str | None,
+    tests_dir: Path | None,
+    force_strategy: str | None,
+    resume_state: RunState | None = None,
 ):
+    """Generate, build, and (if a test set exists) test the module, feeding
+    build errors or test failures back to the model. Each stage -- "get it to
+    build" and "get tests to pass" -- gets its own budget of max_iterations
+    rounds; the round that first achieves a successful build doesn't consume
+    the test-fix budget, even though it also runs tests. Returns the final
+    Preparation, the last test results, and the Conversation (for saving
+    state so --continue can resume)."""
+    from aigram.testing import run_tests
+
     filenames = [p.name for p in out_paths]
     raw_path = outdir / f"{mode.name}.raw"
-    model, api_key, api_base = get_ai_config()
-    messages = build_messages(mode, language, filenames, lang_model, spec_text)
+    log_path = outdir / f"{mode.name}.log"
+    model, api_key, api_base, max_tokens = get_ai_config()
+
+    if resume_state is not None:
+        convo = Conversation(model, resume_state.system_prompt, resume_state.request, max_tokens)
+        convo.set_generation(resume_state.generation)
+        convo.set_feedback(resume_state.feedback)
+        ever_built = resume_state.build_success
+        history = list(resume_state.history)
+    else:
+        system_prompt = build_system_prompt(mode, language, filenames, lang_model, spec_text)
+        request = f"Generate the {mode.name} module for {language}."
+        convo = Conversation(model, system_prompt, request, max_tokens)
+        ever_built = False
+        history = []
+        if log_path.exists():
+            log_path.unlink()  # fresh transcript for a fresh run; --continue keeps appending
+
+    def with_history(feedback: str) -> str:
+        if not history:
+            return feedback
+        prior = "\n".join(f"{i}. {h}" for i, h in enumerate(history, 1))
+        return (
+            f"Summary of prior attempts (do not repeat a rejected approach unless "
+            f"you have a new justification for it):\n{prior}\n\n{feedback}"
+        )
 
     attempt = 0
+    build_rounds_used = 0
+    test_rounds_used = 0
+    results = []
     while True:
         attempt += 1
-        with console.status(
-            f"[bold]generating {mode.name} module for {language} "
-            f"(attempt {attempt}/{max_iterations})..."
-        ):
+        if not ever_built:
+            build_rounds_used += 1
+            stage_label = f"build attempt {build_rounds_used}/{max_iterations}"
+        else:
+            test_rounds_used += 1
+            stage_label = f"test-fix attempt {test_rounds_used}/{max_iterations}"
+
+        sent_messages = convo.as_messages()
+        with console.status(f"[bold]generating {mode.name} module for {language} ({stage_label})..."):
             rotate(raw_path, attempt - 1)
-            text = fetch_raw_output(model, messages, api_key, api_base, raw_path)
+            text, usage, duration = fetch_raw_output(model, sent_messages, api_key, api_base, raw_path)
+        log_interaction(log_path, f"round {attempt} ({stage_label})", sent_messages, text)
+        convo.set_generation(text)
+        console.print(convo.stats_line(f"generate ({stage_label})", duration, usage))
+
+        round_summary = parse_summary(strip_reasoning(text)) or "(no summary provided)"
+        console.print(f"[cyan]summary:[/cyan] {round_summary}")
 
         files = parse_generated_files(text, filenames)
         for out_path, filename in zip(out_paths, filenames):
@@ -238,24 +339,57 @@ def generate_with_retries(
             out_path.write_text(files[filename])
             console.print(f"[green]wrote[/green] {out_path}")
 
+        build_start = time.perf_counter()
         prep = lang_model.prepare_test(out_paths)
-        if prep.success or attempt >= max_iterations:
-            return prep
-
         console.print(
-            f"[yellow]build failed (attempt {attempt}/{max_iterations}), "
-            f"asking model to fix:[/yellow]\n{prep.diagnostics}"
+            phase_line(f"build ({stage_label})", time.perf_counter() - build_start)
+            + (" [green]OK[/green]" if prep.success else " [red]FAILED[/red]")
         )
-        messages.append({"role": "assistant", "content": text})
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "The build failed with the following error. Fix it and resend ALL "
-                    f"files using the same ===FILE=== format.\n\n{prep.diagnostics}"
-                ),
-            }
+
+        if not prep.success:
+            first_line = prep.diagnostics.splitlines()[0] if prep.diagnostics else "unknown error"
+            history.append(f"Round {attempt} ({stage_label}): {round_summary} -> build FAILED: {first_line}")
+            convo.set_feedback(with_history(
+                "The build failed with the following error. Fix it and resend ALL "
+                f"files using the same ===FILE=== format.\n\n{prep.diagnostics}"
+            ))
+            budget_used = test_rounds_used if ever_built else build_rounds_used
+            if budget_used >= max_iterations:
+                return prep, results, convo, history  # feedback left in place, for --continue
+            continue
+
+        ever_built = True
+        if tests_dir is None:
+            history.append(f"Round {attempt} ({stage_label}): {round_summary} -> build succeeded")
+            convo.set_feedback("")  # nothing left to fix
+            return prep, results, convo, history
+
+        test_start = time.perf_counter()
+        results = run_tests(tests_dir, prep, mode, force_strategy, outdir)
+        failed = [r for r in results if not r.passed]
+        console.print(
+            phase_line(f"tests ({stage_label})", time.perf_counter() - test_start)
+            + f" {len(results) - len(failed)}/{len(results)} passed"
         )
+
+        if not failed:
+            history.append(f"Round {attempt} ({stage_label}): {round_summary} -> all tests passed")
+            convo.set_feedback("")  # nothing left to fix
+            return prep, results, convo, history
+
+        failure_summary = "\n".join(f"- {r.name}: {r.detail}" for r in failed)
+        history.append(
+            f"Round {attempt} ({stage_label}): {round_summary} -> "
+            f"{len(results) - len(failed)}/{len(results)} tests passed; "
+            f"failing: {', '.join(r.name for r in failed)}"
+        )
+        convo.set_feedback(with_history(
+            f"The build succeeded, but {len(failed)}/{len(results)} test case(s) failed:\n"
+            f"{failure_summary}\n\nFix the module to satisfy the specification and resend ALL "
+            "files using the same ===FILE=== format."
+        ))
+        if test_rounds_used >= max_iterations:
+            return prep, results, convo, history  # feedback left in place, for --continue
 
 
 def run_mode(
@@ -267,7 +401,8 @@ def run_mode(
     self_test: bool = False,
     report: bool = False,
     existing: bool = False,
-    max_iterations: int = 1,
+    continue_run: bool = False,
+    max_iterations: int = 2,
 ) -> None:
     from aigram.lang import load_language_model
     from aigram.lang.base import UnsupportedLanguageError, UnsupportedModeError
@@ -282,6 +417,15 @@ def run_mode(
 
     out_path = Path(outdir)
     out_path.mkdir(parents=True, exist_ok=True)
+    state_file = state_path(out_path, mode.name)
+
+    resume_state = None
+    if continue_run:
+        if not state_file.exists():
+            console.print(f"[red]error:[/red] no previous run found at {state_file}")
+            raise SystemExit(1)
+        resume_state = load_state(state_file)
+        console.print(f"[dim]continuing from {state_file}[/dim]")
 
     try:
         lang_model = load_language_model(language, mode.name, lang_impl)
@@ -290,6 +434,8 @@ def run_mode(
         raise SystemExit(1)
 
     out_paths = [out_path / f"{mode.name}{fs.suffix}" for fs in lang_model.module_files()]
+    force_strategy = "report" if report else ("self-test" if self_test else None)
+    tests_dir = tests_dir if tests_dir.exists() else None
 
     if existing:
         missing = [p for p in out_paths if not p.exists()]
@@ -300,18 +446,49 @@ def run_mode(
             )
             raise SystemExit(1)
         prep = lang_model.prepare_test(out_paths)
-    else:
-        prep = generate_with_retries(
-            mode, language, out_paths, out_path, lang_model, max_iterations, spec_text
-        )
+        if not prep.success:
+            console.print(f"[red]build failed:[/red]\n{prep.diagnostics}")
+            raise SystemExit(1)
+        console.print("[green]build OK[/green]")
+        if tests_dir is not None:
+            from aigram.testing import run_tests
+
+            run_tests(tests_dir, prep, mode, force_strategy, out_path)
+        return
+
+    if resume_state is not None and not resume_state.feedback:
+        console.print("[green]previous run already succeeded; nothing to refine[/green]")
+        return
+
+    started_at = resume_state.started_at if resume_state else datetime.now(timezone.utc).isoformat()
+    prep, results, convo, history = run_refine_loop(
+        mode, language, out_paths, out_path, lang_model, max_iterations, spec_text,
+        tests_dir, force_strategy, resume_state,
+    )
+
+    prompt_tokens, completion_tokens, duration, any_actual = convo.usage_totals()
+    save_state(state_file, RunState(
+        mode=mode.name,
+        language=language,
+        spec_dir=spec_dir,
+        outdir=outdir,
+        system_prompt=convo.system_prompt,
+        request=convo.request,
+        generation=convo.generation.content,
+        feedback=convo.feedback.content,
+        build_success=prep.success,
+        build_diagnostics=prep.diagnostics,
+        test_results=[{"name": r.name, "passed": r.passed, "detail": r.detail} for r in results],
+        history=history,
+        total_prompt_tokens=prompt_tokens,
+        total_completion_tokens=completion_tokens,
+        total_duration=duration,
+        token_source="actual" if any_actual else "estimated",
+        started_at=started_at,
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    ))
 
     if not prep.success:
         console.print(f"[red]build failed:[/red]\n{prep.diagnostics}")
         raise SystemExit(1)
     console.print("[green]build OK[/green]")
-
-    if tests_dir.exists():
-        from aigram.testing import run_tests
-
-        force_strategy = "report" if report else ("self-test" if self_test else None)
-        run_tests(tests_dir, prep, mode, force_strategy, out_path)
