@@ -75,14 +75,92 @@ END_MARKER_RE = re.compile(r"===END===\s*$")
 # different concern from "this one response got cut off mid-file").
 MAX_CONTINUATIONS = 5
 
-CONTINUE_REQUEST = (
+# How many lines from the start of a continuation response to search for the
+# echoed anchor line. Kept small and close to the top deliberately: the model
+# is instructed to echo the anchor immediately, so a match found deep in the
+# response is more likely a coincidental repeat of a common line (a lone "}",
+# a blank line) than genuine compliance -- better to fall back than splice on
+# a false match.
+ANCHOR_SEARCH_LINES = 5
+
+# Anchor lines shorter than this (after stripping) are too generic to trust
+# as a splice point ("}", "{", "") -- multiple such lines can plausibly occur
+# within the search window, so skip anchor matching entirely for these and
+# fall back to the legacy blind-append reconstruction instead.
+MIN_ANCHOR_LEN = 6
+
+# Used when the previous response was cut off mid-line and the discarded
+# line is substantial enough to serve as a reliable splice point. The model
+# is sent its own output UNTRIMMED (including the partial line) so it has
+# full context to resume from and so the resent prompt stays byte-identical
+# to what the server already generated -- maximizing KV/prefix cache reuse on
+# backends that cache across calls. It's asked to echo the last complete line
+# verbatim before continuing so the harness can locate the exact splice point
+# in the reply, rather than trusting a blind concatenation.
+CONTINUE_REQUEST_ANCHOR = (
     "Your previous response was cut off before the required ===END=== marker "
-    "-- it hit an output length limit partway through. Continue EXACTLY from "
-    "where you left off: do not repeat any content already written, do not "
-    "restart the summary or any file, and do not add any commentary about the "
-    "cutoff. Resume output immediately, and finish with ===END=== once the "
-    "last file is complete."
+    "-- it hit an output length limit partway through a line. To resynchronize: "
+    "first, repeat this exact line verbatim (it is the last COMPLETE line you "
+    "wrote):\n\n{anchor}\n\n"
+    "Then continue by finishing the line that was cut off after it, and carry "
+    "on normally from there. Do not repeat any other earlier lines, do not "
+    "restart the summary or any file from the top, and do not add any "
+    "commentary about the cutoff -- the repeated line must be the first thing "
+    "in your reply. Finish with ===END=== once the last file is complete."
 )
+
+# Fallback used when there's no usable anchor (e.g. the cutoff landed right
+# after a trivial or blank line) or when a prior anchor-based continuation
+# didn't come back with a matching echo. Same discard-and-rewrite strategy as
+# before: trims the discarded partial line out of context entirely rather
+# than risking a bad splice against an unverifiable resumption point.
+CONTINUE_REQUEST_LEGACY = (
+    "Your previous response was cut off before the required ===END=== marker "
+    "-- it hit an output length limit partway through a line. The assistant "
+    "turn above has been trimmed back to the end of the last complete line; "
+    "whatever partial line you were writing when cut off has been discarded "
+    "entirely, so it is not part of what you already wrote. Continue with a "
+    "full line: rewrite that discarded line from its start, then carry on "
+    "normally. Do not repeat any earlier (complete) lines, do not restart the "
+    "summary or any file from the top, and do not add any commentary about "
+    "the cutoff. Finish with ===END=== once the last file is complete."
+)
+
+
+def split_trailing_partial_line(text: str) -> tuple[str, str, str]:
+    """Split text into (trimmed_prefix, last_complete_line, partial_tail).
+
+    trimmed_prefix is `text` with any trailing incomplete line removed (the
+    same reconstruction target as the old trim-and-discard behavior).
+    last_complete_line is the line immediately before the cut, used as the
+    anchor to ask the model to echo. partial_tail is the incomplete line
+    itself (empty if `text` ends cleanly on a newline)."""
+    if text.endswith("\n"):
+        parts = text.split("\n")
+        last_complete_line = parts[-2] if len(parts) >= 2 else ""
+        return text, last_complete_line, ""
+
+    last_newline = text.rfind("\n")
+    if last_newline == -1:
+        return "", "", text
+    trimmed_prefix = text[: last_newline + 1]
+    prior_newline = text.rfind("\n", 0, last_newline)
+    last_complete_line = text[prior_newline + 1 : last_newline]
+    partial_tail = text[last_newline + 1 :]
+    return trimmed_prefix, last_complete_line, partial_tail
+
+
+def find_anchor_split(continuation_text: str, anchor_line: str) -> str | None:
+    """Search the first ANCHOR_SEARCH_LINES lines of a continuation response
+    for a line matching `anchor_line` (compared with trailing whitespace
+    ignored, to tolerate harmless respacing). Returns everything after the
+    matched line if found, else None."""
+    lines = strip_reasoning(continuation_text).split("\n")
+    target = anchor_line.rstrip()
+    for i, line in enumerate(lines[:ANCHOR_SEARCH_LINES]):
+        if line.rstrip() == target:
+            return "\n".join(lines[i + 1 :])
+    return None
 
 
 def has_end_marker(text: str) -> bool:
@@ -340,12 +418,24 @@ def fetch_with_continuation(
     """Fetch a completion, automatically requesting continuations if the
     response is missing the required ===END=== terminator -- the provider-
     agnostic signal that it was cut off by an output-length limit partway
-    through a large file, rather than truncating silently. Concatenates text
-    and sums usage/duration across sub-calls; the first sub-call streams to
-    raw_path as usual, later ones are appended. Every sub-call (including
-    continuations) is logged individually, so a splice-boundary issue in the
-    concatenated result can be traced back to exactly where it was joined --
-    naive string concatenation at that boundary is the main risk here."""
+    through a large file, rather than truncating silently. Sums usage/
+    duration across sub-calls; the first sub-call streams to raw_path as
+    usual, later ones are appended. Every sub-call (including continuations)
+    is logged individually, so a splice-boundary issue in the reconstructed
+    result can be traced back to exactly where it was joined.
+
+    A truncated response is, by construction, cut off at an arbitrary
+    mid-line (often mid-token) position. Rather than discarding that partial
+    line before asking for more (which would mean resending a prompt that no
+    longer matches what the server already generated, defeating any
+    prefix/KV cache reuse the backend might do across calls), the model is
+    sent its own output untouched and asked to echo the last COMPLETE line
+    verbatim before continuing. That echo gives the harness a verifiable
+    splice point -- find that line in the reply and keep everything after it
+    -- instead of trusting a blind concatenation to land in the right place.
+    If the echo doesn't show up within ANCHOR_SEARCH_LINES lines (or there's
+    no line substantial enough to anchor on in the first place), this falls
+    back to the older discard-and-rewrite strategy for that round."""
     from aigram.provider import LLMResponse
 
     full_text = ""
@@ -353,6 +443,8 @@ def fetch_with_continuation(
     total_duration = 0.0
     any_usage = False
     round_messages = list(messages)
+    pending_prefix = ""  # reconstruction base for the response about to arrive
+    pending_anchor: str | None = None  # anchor line requested for that response, if any
 
     for i in range(MAX_CONTINUATIONS + 1):
         part_label = label if i == 0 else f"{label} [continuation {i}/{MAX_CONTINUATIONS}]"
@@ -362,13 +454,27 @@ def fetch_with_continuation(
                 f.write(response.text)
         log_interaction(log_path, part_label, round_messages, response.text)
 
-        full_text += response.text
         total_duration += response.duration
         if response.usage:
             any_usage = True
             total_prompt += response.usage.get("prompt_tokens", 0)
             total_completion += response.usage.get("completion_tokens", 0)
             total_total += response.usage.get("total_tokens", 0)
+
+        if i == 0:
+            full_text = response.text
+        elif pending_anchor is not None:
+            remainder = find_anchor_split(response.text, pending_anchor)
+            if remainder is None:
+                console.print(
+                    "[yellow]warning:[/yellow] continuation did not echo the expected "
+                    f"anchor line within the first {ANCHOR_SEARCH_LINES} lines; "
+                    "falling back to a blind append"
+                )
+                remainder = strip_reasoning(response.text)
+            full_text = pending_prefix + remainder
+        else:
+            full_text = pending_prefix + strip_reasoning(response.text)
 
         if has_end_marker(full_text) or i >= MAX_CONTINUATIONS:
             break
@@ -377,9 +483,24 @@ def fetch_with_continuation(
             f"[yellow]response appears truncated (no ===END=== marker), "
             f"requesting continuation ({i + 1}/{MAX_CONTINUATIONS})...[/yellow]"
         )
+
+        trimmed_prefix, anchor_line, _partial_tail = split_trailing_partial_line(full_text)
+        pending_prefix = trimmed_prefix
+        if len(anchor_line.strip()) >= MIN_ANCHOR_LEN:
+            pending_anchor = anchor_line
+            # Send the untrimmed text -- keeps the resent prompt identical to
+            # what the server already generated, for cache reuse, and gives
+            # the model the actual cut-off line to finish rather than a gap.
+            assistant_content = full_text
+            continue_prompt = CONTINUE_REQUEST_ANCHOR.format(anchor=anchor_line)
+        else:
+            pending_anchor = None
+            assistant_content = trimmed_prefix
+            continue_prompt = CONTINUE_REQUEST_LEGACY
+
         round_messages = round_messages + [
-            {"role": "assistant", "content": response.text},
-            {"role": "user", "content": CONTINUE_REQUEST},
+            {"role": "assistant", "content": assistant_content},
+            {"role": "user", "content": continue_prompt},
         ]
 
     if not has_end_marker(full_text):

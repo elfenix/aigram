@@ -16,7 +16,11 @@ from pathlib import Path
 
 from aigram.context import DEFAULT_MAX_TOKENS
 
-DEFAULT_TIMEOUT = 60.0
+# Mistral occasionally routes a request through a slower "thinking" path
+# that runs well past a typical request timeout before the first token
+# lands; 60s was tuned for plain completions and kept firing false timeouts
+# on those.
+DEFAULT_TIMEOUT = 300.0
 DEFAULT_AGENT = "ai"
 AGENT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
