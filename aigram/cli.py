@@ -46,15 +46,32 @@ def cmd_config(args: argparse.Namespace) -> None:
     console.print(f"[green]set[/green] {section}.{name}")
 
 
-def cmd_gen_module(module_name: str, args: argparse.Namespace) -> None:
+def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
     from aigram import ai  # deferred: pulls in litellm, which is slow to import
 
-    module = ai.MODULES[module_name]
-    ai.gen_module(module, args.language, args.out, args.raw_output)
+    if (args.self_test or args.report or args.existing) and args.tests is None:
+        console.print("[red]error:[/red] --self-test, --report, and --existing require --tests")
+        raise SystemExit(1)
+
+    mode = ai.MODES[mode_name]
+    ai.run_mode(
+        mode,
+        args.language,
+        args.out,
+        lang_impl=args.lang_impl,
+        raw_output_path=args.raw_output,
+        tests_dir=args.tests,
+        outdir=args.outdir,
+        self_test=args.self_test,
+        report=args.report,
+        existing=args.existing,
+        force=args.force,
+        max_iterations=args.iterations,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    from aigram.ai import MODULES  # cheap: does not import litellm itself
+    from aigram.ai import MODES  # cheap: does not import litellm itself
 
     parser = argparse.ArgumentParser(prog="aigram")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -65,22 +82,54 @@ def build_parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--list", "-l", action="store_true", help="list all configuration")
     config_parser.set_defaults(func=cmd_config)
 
-    for module in MODULES.values():
-        gen_parser = subparsers.add_parser(
-            f"gen{module.name}", help=f"generate the {module.name} module"
-        )
-        gen_parser.add_argument(
+    for mode in MODES.values():
+        mode_parser = subparsers.add_parser(mode.name, help=f"generate/test the {mode.name} module")
+        mode_parser.add_argument(
             "-l", "--language", required=True, help="target programming language"
         )
-        gen_parser.add_argument(
+        mode_parser.add_argument(
             "--out", nargs="+", required=True, metavar="FILE",
-            help="output file(s): one file, or two (header, source) for languages that need it",
+            help="output file(s), in the order the language plugin expects them",
         )
-        gen_parser.add_argument(
+        mode_parser.add_argument(
+            "--lang-impl", metavar="MODULE",
+            help="dotted path to a language plugin module, overriding the built-in one "
+                 "(must define get_mode_implementation)",
+        )
+        mode_parser.add_argument(
             "--raw-output", metavar="FILE",
             help="save the raw LLM response to FILE as it streams in, before parsing",
         )
-        gen_parser.set_defaults(func=lambda args, name=module.name: cmd_gen_module(name, args))
+        mode_parser.add_argument(
+            "--tests", metavar="DIR",
+            help="test-set directory of case.in/case.out pairs to run after building",
+        )
+        mode_parser.add_argument(
+            "--outdir", metavar="DIR",
+            help="directory for .out files, if different from --tests (defaults to --tests)",
+        )
+        strategy_group = mode_parser.add_mutually_exclusive_group()
+        strategy_group.add_argument(
+            "--self-test", action="store_true",
+            help="have the model judge its own output instead of comparing to .out files",
+        )
+        strategy_group.add_argument(
+            "--report", action="store_true",
+            help="assume pass after build+run and save actual output as the .out file",
+        )
+        mode_parser.add_argument(
+            "--existing", action="store_true",
+            help="skip generation; treat the --out files as already generated",
+        )
+        mode_parser.add_argument(
+            "-f", dest="force", action="store_true",
+            help="overwrite existing output/.out files instead of erroring",
+        )
+        mode_parser.add_argument(
+            "-i", dest="iterations", type=int, default=1, metavar="COUNT",
+            help="max model round trips if the build fails (default: 1, no retry)",
+        )
+        mode_parser.set_defaults(func=lambda args, name=mode.name: cmd_run_mode(name, args))
 
     return parser
 
