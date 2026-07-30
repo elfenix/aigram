@@ -101,12 +101,77 @@ class Mode:
         )
 
 
+@dataclass
+class LexerMode(Mode):
+    """Compares token-stream output by diffing it against the known-good CSV,
+    rather than the generic substring check -- a lexer's output is line-
+    structured (one token per row), so a line-level diff gives a much more
+    useful failure report than "expected X to appear in Y"."""
+
+    def compare_output(self, actual: str, expected: str) -> list[str]:
+        import difflib
+        import shutil
+        import subprocess
+        import tempfile
+
+        if actual.strip() == expected.strip():
+            return []
+
+        diff_bin = shutil.which("diff")
+        if diff_bin:
+            with tempfile.TemporaryDirectory() as td:
+                expected_path = Path(td) / "expected.csv"
+                actual_path = Path(td) / "actual.csv"
+                expected_path.write_text(expected)
+                actual_path.write_text(actual)
+                result = subprocess.run(
+                    [diff_bin, "-u", str(expected_path), str(actual_path)],
+                    capture_output=True, text=True,
+                )
+                diff_lines = result.stdout.splitlines()
+        else:
+            diff_lines = list(difflib.unified_diff(
+                expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm=""
+            ))
+
+        changed = sum(
+            1 for l in diff_lines if l.startswith(("+", "-")) and not l.startswith(("+++", "---"))
+        )
+        preview = "\n".join(diff_lines[:15])
+        return [f"{changed} token line(s) differ from expected:\n{preview}"]
+
+    def self_test_prompt(self, test_input: str, actual_output: str) -> str:
+        return (
+            f"You generated a '{self.name}' module ({self.prompt})\n\n"
+            "When a known-good reference is available, output is verified by a "
+            "line-by-line diff of the CSV token stream against it: every extra, "
+            "missing, reordered, or differently-valued token line counts as a "
+            "mismatch, with no tolerance for stray tokens the specification didn't "
+            "ask for. Judge this output the same way: check it against the "
+            "specification's field layout and lexical rules line by line, as if "
+            "diffing it against a correct reference.\n\n"
+            "Given the following test input and the program's actual output, judge "
+            "whether the output is correct.\n\n"
+            f"--- INPUT ---\n{test_input}\n\n--- ACTUAL OUTPUT ---\n{actual_output}\n\n"
+            "Respond with PASS or FAIL on the first line, followed by a brief explanation."
+        )
+
+
 MODES = {
     "hello": Mode(
         name="hello",
         prompt=(
             "Generate a function 'Greeting' that accepts a single 'name' parameter "
             "and returns a greeting string for that name."
+        ),
+    ),
+    "lexer": LexerMode(
+        name="lexer",
+        prompt=(
+            "Generate a lexer/tokenizer for the language described in the "
+            "specification below. Scan source text into a stream of tokens "
+            "matching the field layout, token types, and lexical rules given "
+            "there."
         ),
     ),
 }

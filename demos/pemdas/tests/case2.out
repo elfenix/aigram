@@ -1,0 +1,8 @@
+type,value,line,col
+LPAREN,(,1,0
+NUMBER,1,1,1
+PLUS,+,1,2
+NUMBER,2,1,3
+RPAREN,),1,4
+STAR,*,1,5
+NUMBER,3,1,6
