@@ -1,3 +1,4 @@
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,8 +48,9 @@ def run_test_case(
     force_strategy: str | None,
     force: bool,
     outdir: Path,
+    actualdir: Path,
 ) -> TestResult:
-    actual_path = case.input_path.with_suffix(".actual")
+    actual_path = actualdir / f"{case.name}.actual"
     try:
         prep.run_test(case.input_path, actual_path)
     except TestExecutionError as e:
@@ -87,10 +89,22 @@ def run_tests(
     force_strategy: str | None,
     force: bool,
     outdir: Path | None = None,
+    actualdir: Path | None = None,
 ) -> list[TestResult]:
     outdir = outdir if outdir is not None else tests_dir
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    if actualdir is None:
+        actualdir = Path(tempfile.mkdtemp(prefix="aigram-actual-"))
+        console.print(f"[dim]actual test output saved to {actualdir}[/dim]")
+    else:
+        actualdir.mkdir(parents=True, exist_ok=True)
+
     cases = discover_test_cases(tests_dir, outdir)
-    results = [run_test_case(case, prep, mode, force_strategy, force, outdir) for case in cases]
+    results = [
+        run_test_case(case, prep, mode, force_strategy, force, outdir, actualdir)
+        for case in cases
+    ]
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("Case")

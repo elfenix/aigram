@@ -41,15 +41,16 @@ class LanguageModel(Protocol):
     def prepare_test(self, outfiles: list[Path]) -> Preparation: ...
 
 
-def run_process_test(
-    argv: list[str], test_input: Path, output_file: Path, timeout: float = 5.0
+def run_fixture_test(
+    argv_prefix: list[str], test_input: Path, output_file: Path, timeout: float = 5.0
 ) -> None:
-    """Shared stdin->stdout test runner: feed test_input to argv, write its
-    stdout to output_file. Used by language plugins whose modes follow that
-    contract. Raises TestExecutionError on crash/timeout/nonzero exit."""
+    """Shared file-based test runner, common across all languages: invoke
+    `argv_prefix... <test_input> <output_file>` and require it to write
+    output_file itself. Used by language plugins whose test fixtures follow
+    that contract. Raises TestExecutionError on crash/timeout/nonzero exit."""
+    argv = [*argv_prefix, str(test_input), str(output_file)]
     try:
-        with test_input.open("rb") as stdin:
-            proc = subprocess.run(argv, stdin=stdin, capture_output=True, timeout=timeout)
+        proc = subprocess.run(argv, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise TestExecutionError(f"test timed out after {timeout}s")
 
@@ -57,4 +58,5 @@ def run_process_test(
         stderr = proc.stderr.decode(errors="replace")
         raise TestExecutionError(f"process exited with code {proc.returncode}: {stderr}")
 
-    output_file.write_bytes(proc.stdout)
+    if not output_file.exists():
+        raise TestExecutionError("test driver did not produce an output file")

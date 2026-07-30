@@ -4,18 +4,24 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from aigram.lang.base import FileSpec, TestExecutionError, UnsupportedModeError, run_process_test
+from aigram.lang.base import FileSpec, TestExecutionError, UnsupportedModeError, run_fixture_test
 
 LANG_RULES = (
-    "Use C99. Prefer the standard library only; do not depend on third-party "
-    "headers. Guard header files with include guards."
+    "Use C99 (compiled with GNU/POSIX extensions enabled, so common POSIX "
+    "functions like strdup are available). Prefer the standard library only; "
+    "do not depend on third-party headers. Guard header files with include guards."
 )
 
+SUPPORT_DIR = Path(__file__).parent / "c_support"
+
+HELLO_FIXTURE = SUPPORT_DIR / "fixture-hello.c"
 HELLO_MODE_RULES = (
-    "In addition to the 'Greeting' function, provide a 'main' entry point: read "
-    "exactly two lines from standard input (the name, then the language), call "
-    "Greeting with them, and print only the returned string to standard output "
-    "followed by a newline. Do not print anything else."
+    'Include the header "hello_result.h" (already provided; do not define your '
+    "own header or redeclare the prototype). Implement exactly:\n"
+    "    char *Greeting(const char *name);\n"
+    "Allocate the returned string with malloc; the caller is responsible for "
+    "freeing it. Do not define a main function -- the module is compiled "
+    "together with a fixed external test driver that provides one."
 )
 
 
@@ -28,12 +34,12 @@ class CPreparation:
     def run_test(self, test_input: Path, output_file: Path, timeout: float = 5.0) -> None:
         if not self.success or self.binary_path is None:
             raise TestExecutionError("build failed, cannot run tests")
-        run_process_test([str(self.binary_path)], test_input, output_file, timeout)
+        run_fixture_test([str(self.binary_path)], test_input, output_file, timeout)
 
 
 class HelloModel:
     def module_files(self) -> list[FileSpec]:
-        return [FileSpec(".c", "source"), FileSpec(".h", "header")]
+        return [FileSpec(".c", "source")]
 
     def lang_rules(self) -> str:
         return LANG_RULES
@@ -52,7 +58,12 @@ class HelloModel:
 
         workdir = Path(tempfile.mkdtemp(prefix="aigram-c-"))
         binary_path = workdir / "module"
-        cmd = [cc, "-std=c99", "-Wall", "-I", str(source.parent), str(source), "-o", str(binary_path)]
+        cmd = [
+            cc, "-std=gnu99", "-Wall",
+            "-I", str(SUPPORT_DIR),
+            str(HELLO_FIXTURE), str(source),
+            "-o", str(binary_path),
+        ]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             return CPreparation(success=False, diagnostics=result.stderr)

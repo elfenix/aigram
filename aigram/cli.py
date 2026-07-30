@@ -49,8 +49,10 @@ def cmd_config(args: argparse.Namespace) -> None:
 def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
     from aigram import ai  # deferred: pulls in litellm, which is slow to import
 
-    if (args.self_test or args.report or args.existing) and args.tests is None:
-        console.print("[red]error:[/red] --self-test, --report, and --existing require --tests")
+    if (args.self_test or args.report or args.existing) and args.tests is None and args.spec is None:
+        console.print(
+            "[red]error:[/red] --self-test, --report, and --existing require --tests or --spec"
+        )
         raise SystemExit(1)
 
     mode = ai.MODES[mode_name]
@@ -60,8 +62,10 @@ def cmd_run_mode(mode_name: str, args: argparse.Namespace) -> None:
         args.out,
         lang_impl=args.lang_impl,
         raw_output_path=args.raw_output,
+        spec_dir=args.spec,
         tests_dir=args.tests,
         outdir=args.outdir,
+        actualdir=args.actualdir,
         self_test=args.self_test,
         report=args.report,
         existing=args.existing,
@@ -101,12 +105,22 @@ def build_parser() -> argparse.ArgumentParser:
             help="save the raw LLM response to FILE as it streams in, before parsing",
         )
         mode_parser.add_argument(
+            "--spec", metavar="DIR",
+            help="spec directory containing spec.md (prompt context) and a tests/ "
+                 "folder of case.in/case.out pairs; sets --tests and --outdir "
+                 "defaults to DIR/tests unless overridden",
+        )
+        mode_parser.add_argument(
             "--tests", metavar="DIR",
             help="test-set directory of case.in/case.out pairs to run after building",
         )
         mode_parser.add_argument(
             "--outdir", metavar="DIR",
             help="directory for .out files, if different from --tests (defaults to --tests)",
+        )
+        mode_parser.add_argument(
+            "--actualdir", metavar="DIR",
+            help="directory to save actual test output to (defaults to a tempdir)",
         )
         strategy_group = mode_parser.add_mutually_exclusive_group()
         strategy_group.add_argument(

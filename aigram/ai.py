@@ -72,26 +72,29 @@ MODES = {
     "hello": Mode(
         name="hello",
         prompt=(
-            "Generate a function 'Greeting' that accepts a 'name' parameter and a "
-            "'language' parameter (a human language, e.g. 'english', 'spanish'), and "
-            "returns a string with a unique greeting for that user in that language."
+            "Generate a function 'Greeting' that accepts a single 'name' parameter "
+            "and returns a greeting string for that name."
         ),
     ),
 }
 
 
 def build_messages(
-    mode: Mode, language: str, filenames: list[str], lang_model: LanguageModel
+    mode: Mode,
+    language: str,
+    filenames: list[str],
+    lang_model: LanguageModel,
+    spec_text: str | None = None,
 ) -> list[dict]:
-    system_prompt = "\n\n".join(
-        [
-            CORE_GROUND_RULES.format(language=language),
-            mode.prompt,
-            lang_model.lang_rules(),
-            lang_model.mode_rules(),
-            FILE_PROTOCOL.format(count=len(filenames), filenames=", ".join(filenames)),
-        ]
-    )
+    parts = [CORE_GROUND_RULES.format(language=language), mode.prompt]
+    if spec_text:
+        parts.append(f"Specification:\n{spec_text}")
+    parts += [
+        lang_model.lang_rules(),
+        lang_model.mode_rules(),
+        FILE_PROTOCOL.format(count=len(filenames), filenames=", ".join(filenames)),
+    ]
+    system_prompt = "\n\n".join(parts)
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": f"Generate the {mode.name} module for {language}."},
@@ -211,10 +214,11 @@ def generate_with_retries(
     lang_model: LanguageModel,
     raw_output_path: str | None,
     max_iterations: int,
+    spec_text: str | None = None,
 ):
     filenames = [p.name for p in out_paths]
     model, api_key, api_base = get_ai_config()
-    messages = build_messages(mode, language, filenames, lang_model)
+    messages = build_messages(mode, language, filenames, lang_model, spec_text)
 
     attempt = 0
     while True:
@@ -257,8 +261,10 @@ def run_mode(
     out: list[str],
     lang_impl: str | None = None,
     raw_output_path: str | None = None,
+    spec_dir: str | None = None,
     tests_dir: str | None = None,
     outdir: str | None = None,
+    actualdir: str | None = None,
     self_test: bool = False,
     report: bool = False,
     existing: bool = False,
@@ -267,6 +273,19 @@ def run_mode(
 ) -> None:
     from aigram.lang import load_language_model
     from aigram.lang.base import UnsupportedLanguageError, UnsupportedModeError
+
+    spec_text = None
+    if spec_dir is not None:
+        spec_path = Path(spec_dir)
+        spec_md = spec_path / "spec.md"
+        if not spec_md.exists():
+            console.print(f"[red]error:[/red] {spec_md} does not exist")
+            raise SystemExit(1)
+        spec_text = spec_md.read_text()
+        if tests_dir is None:
+            tests_dir = str(spec_path / "tests")
+        if outdir is None:
+            outdir = str(spec_path / "tests")
 
     try:
         lang_model = load_language_model(language, mode.name, lang_impl)
@@ -304,7 +323,7 @@ def run_mode(
                 )
                 raise SystemExit(1)
         prep = generate_with_retries(
-            mode, language, out_paths, lang_model, raw_output_path, max_iterations
+            mode, language, out_paths, lang_model, raw_output_path, max_iterations, spec_text
         )
 
     if not prep.success:
@@ -323,4 +342,5 @@ def run_mode(
             force_strategy,
             force,
             outdir=Path(outdir) if outdir is not None else None,
+            actualdir=Path(actualdir) if actualdir is not None else None,
         )
